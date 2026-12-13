@@ -22,24 +22,28 @@ for (const name of required) {
   }
 }
 
-const app = express();
 const baseUrl = process.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
-const callbackUrl = `${baseUrl}/auth/instagram/callback`;
 
 if (!baseUrl.startsWith("https://")) {
   throw new Error("PUBLIC_BASE_URL must use HTTPS.");
 }
+
+const callbackUrl = `${baseUrl}/auth/instagram/callback`;
+const app = express();
 
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
 app.use(helmet());
 
 const redisClient = createClient({ url: process.env.REDIS_URL });
+
 redisClient.on("error", (err) => {
-  // Do not log connection strings, tokens, or other secrets.
+  // Do not log connection URLs or credentials.
   console.error("Redis connection error:", err.message);
 });
+
 await redisClient.connect();
+console.log("Connected to Redis");
 
 app.use(
   session({
@@ -70,13 +74,13 @@ const loginLimiter = rateLimit({
 });
 
 app.get("/", (_req, res) => {
-  res.type("text").send("Service is running.");
+  res.type("text").send('Service is running. <a href="/auth/instagram">Connect Instagram</a>');
 });
 
 app.get("/auth/instagram", loginLimiter, (req, res, next) => {
   req.session.oauthState = crypto.randomBytes(32).toString("hex");
 
-  // Save state before redirecting, so it exists when Meta redirects back.
+  // Persist the session before redirecting to Meta.
   req.session.save((err) => {
     if (err) return next(err);
 
@@ -101,25 +105,45 @@ app.get("/auth/instagram/callback", loginLimiter, async (req, res) => {
   const { code, state, error } = req.query;
   const expectedState = req.session.oauthState;
 
-  if (
-    typeof state !== "string" ||
-    typeof expectedState !== "string" ||
-    !crypto.timingSafeEqual(
-      Buffer.from(state),
-      Buffer.from(expectedState)
-    )
-  ) {
-    return res.status(400).send("Invalid login response.");
+  if (typeof state !== "string") {
+    console.warn("Instagram OAuth callback: state missing");
+    return res.status(400).send("Login could not be verified. Start again from the app.");
   }
 
+  if (typeof expectedState !== "string") {
+    console.warn("Instagram OAuth callback: saved session state missing");
+    return res.status(400).send("Login could not be verified. Start again from the app.");
+  }
+
+  const received = Buffer.from(state);
+  const expected = Buffer.from(expectedState);
+
+  if (
+    received.length !== expected.length ||
+    !crypto.timingSafeEqual(received, expected)
+  ) {
+    console.warn("Instagram OAuth callback: state mismatch");
+    return res.status(400).send("Login could not be verified. Start again from the app.");
+  }
+
+  // Clear the one-time state before processing the callback.
   delete req.session.oauthState;
 
+  try {
+    await new Promise((resolve, reject) => {
+      req.session.save((err) => (err ? reject(err) : resolve()));
+    });
+  } catch (err) {
+    console.error("Could not save OAuth session:", err.message);
+    return res.status(500).send("Login could not be completed.");
+  }
+
   if (error) {
-    return res.status(400).send("Login was canceled or could not be completed.");
+    return res.status(400).send("Instagram login was canceled or could not be completed.");
   }
 
   if (typeof code !== "string") {
-    return res.status(400).send("Missing authorization code.");
+    return res.status(400).send("Login response did not include an authorization code.");
   }
 
   try {
@@ -137,20 +161,20 @@ app.get("/auth/instagram/callback", loginLimiter, async (req, res) => {
     const response = await fetch(tokenUrl, {
       signal: AbortSignal.timeout(10_000),
     });
+
     const result = await response.json();
 
     if (!response.ok || typeof result.access_token !== "string") {
-      // Avoid logging the response body: it may contain sensitive data.
+      // Do not log the response body; it may contain sensitive information.
       console.error("Meta token exchange failed; HTTP status:", response.status);
       return res.status(502).send("Login could not be completed.");
     }
 
-    // TODO: Save the token securely in a database, encrypted at rest,
-    // and associate it with the authenticated user. Do not return it
-    // to the browser, put it in a URL, or log it.
-    return res.status(501).send(
-      "Login completed, but secure token storage has not been configured."
-    );
+    // TODO: Store the access token securely, encrypted at rest, and associate
+    // it with the authenticated user. Do not return it to the browser or log it.
+    return res
+      .status(501)
+      .send("Login succeeded, but secure token storage is not configured.");
   } catch (err) {
     console.error("OAuth callback error:", err.message);
     return res.status(502).send("Login could not be completed.");
@@ -163,6 +187,7 @@ app.use((err, _req, res, _next) => {
 });
 
 const port = process.env.PORT || 3000;
+
 app.listen(port, "0.0.0.0", () => {
   console.log(`Server listening on port ${port}`);
 });
