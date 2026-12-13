@@ -74,7 +74,9 @@ const loginLimiter = rateLimit({
 });
 
 app.get("/", (_req, res) => {
-  res.type("text").send('Service is running. <a href="/auth/instagram">Connect Instagram</a>');
+  res.type("html").send(
+    '<p>Service is running.</p><a href="/auth/instagram">Connect Instagram</a>'
+  );
 });
 
 app.get("/auth/instagram", loginLimiter, (req, res, next) => {
